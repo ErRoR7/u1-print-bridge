@@ -1147,6 +1147,8 @@
     });
     var ir = $("#ironing-check");
     if (ir) ir.checked = false;
+    var al = $("#adaptive-layers-check");
+    if (al) al.checked = false;
     var flc = $("#first-layer-check");
     if (flc) flc.checked = false;
     document.querySelectorAll("#scale-mode-seg .seg-btn").forEach(function (b) {
@@ -1184,6 +1186,8 @@
     if ((v = num("#flt-input")) !== null) o.first_layer_temp = v;
     var ir = $("#ironing-check");
     if (ir && ir.checked) o.ironing = true;
+    var al = $("#adaptive-layers-check");
+    if (al && al.checked) o.adaptive_layer_height = true;
     if ((v = num("#top-shells-input")) !== null) o.top_shell_layers = v;
     if ((v = sel("#top-pattern-select"))) o.top_surface_pattern = v;
     if ((v = num("#infill-density-input")) !== null) o.infill_density = v;

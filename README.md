@@ -6,6 +6,25 @@ tap Start print. No slicer knowledge needed.
 
 ## Changelog
 
+### v1.0.23 — Adaptive layer height (2026-11-28)
+
+- **New per-job override: adaptive layer height.** A checkbox in "More
+  print settings" → "Layer height" (off by default) makes the slicer
+  worker compute a variable layer-height profile from the model's final
+  geometry — thin layers where the surface is nearly flat (domes,
+  shallow slopes), full preset height on steep walls — and embed it in
+  the 3MF as `Metadata/layer_heights_profile.txt`, the file OrcaSlicer's
+  GUI variable-layer-height tool writes (the CLI ignores the
+  `adaptive_layer_height` config key but honors the profile). The
+  computation ports libslic3r's SlicingAdaptive logic, following the
+  MIT-licensed port in u1-maker-hub. Jobs with tree supports get
+  `support_style` patched to `tree_hybrid` for that job only (Orca
+  refuses variable layer heights with default organic trees). 3MF jobs
+  only; STL/OBJ jobs log that the toggle was ignored. The job log
+  reports the planned layer range and count, and warns if the slicer
+  did not apply the profile.
+- Frontend asset versions bumped to 1.0.23.
+
 ### v1.0.22 — OrcaSlicer 2.5.2 (2026-11-23)
 
 - **Slicer upgrade:** OrcaSlicer 2.5.1 → 2.5.2 (maintenance release).

@@ -80,7 +80,8 @@ SEAM_POSITIONS = {"nearest", "aligned", "aligned_back", "back", "random"}
 _OVERRIDE_KEYS = {"brim_type", "brim_width", "first_layer_height",
                   "first_layer_speed", "first_layer_temp", "ironing",
                   "top_shell_layers", "top_surface_pattern", "infill_density",
-                  "infill_pattern", "wall_loops", "seam_position"}
+                  "infill_pattern", "wall_loops", "seam_position",
+                  "adaptive_layer_height"}
 
 
 def _validate_overrides(body: dict) -> dict:
@@ -131,6 +132,10 @@ def _validate_overrides(body: dict) -> dict:
         if not isinstance(raw.get("ironing"), bool):
             raise HTTPException(422, "ironing must be true or false")
         out["ironing"] = raw["ironing"]
+    if raw.get("adaptive_layer_height") is not None:
+        if not isinstance(raw.get("adaptive_layer_height"), bool):
+            raise HTTPException(422, "adaptive_layer_height must be true or false")
+        out["adaptive_layer_height"] = raw["adaptive_layer_height"]
     _num("top_shell_layers", 1, 15, integer=True)
     _enum("top_surface_pattern", TOP_SURFACE_PATTERNS)
     _num("infill_density", 0, 100, integer=True)

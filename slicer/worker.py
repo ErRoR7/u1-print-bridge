@@ -45,6 +45,7 @@ import base64
 import glob
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -966,6 +967,547 @@ def arrange_copies(src: Path, dest: Path, copies: int) -> dict:
     return info
 
 
+# ------------------------------------------------- adaptive layer heights
+#
+# Per-job override (v1.0.23): thin layers where the model's surface is
+# nearly flat (domes, shallow slopes), full preset height on steep walls.
+# OrcaSlicer's CLI ignores the adaptive_layer_height config key, but its
+# 3MF reader honors a per-object height profile in
+# Metadata/layer_heights_profile.txt -- the file the GUI's "Variable layer
+# height" tool saves. The computation below ports that tool's Adaptive
+# button (libslic3r SlicingAdaptive.cpp / Slicing.cpp), following the
+# MIT-licensed port in u1-maker-hub (github.com/acherifi/u1-maker-hub,
+# src/lib/layerHeights.ts and src/lib/geometry.ts). One deliberate
+# deviation: triangle transforms use this module's column-vector
+# convention (_parse_transform/_transform_bbox, translation at indices
+# 3/7/11 -- production-proven by the copies feature), not the reference's
+# row-vector reading of the same attribute string.
+#
+# The profile must be computed from the FINAL geometry (after sanitize,
+# scale and copies), so it runs here in the worker, on the exact file
+# handed to run_slice. Like scale/copies it is 3MF-only: STL/OBJ inputs
+# never become a 3MF in this pipeline, so there is nothing to inject a
+# profile into for them.
+
+LAYER_HEIGHTS_PROFILE = "Metadata/layer_heights_profile.txt"
+_ADAPTIVE_MAX_STEP = 0.04  # most a layer may differ from the one below (mm)
+_ADAPTIVE_EPSILON = 1e-4
+
+
+def _height_for_slope(sin: float, cos: float, base: float) -> float:
+    """Thickest layer that keeps a face's stair steps within the allowed
+    error: the error triangle of a step has a constant area. `sin` and
+    `cos` are those of the angle between the face and the bed."""
+    if cos > 1e-5:
+        return min(base / 0.184, 1.44 * base * math.sqrt(sin / cos))
+    return base / 0.184
+
+
+def _adaptive_profile(faces: list, top: float, limits: dict) -> list:
+    """The height profile as OrcaSlicer stores it: z, height, z, height...
+    from the bed to `top`, one point per layer. `faces` is a list of
+    (lowest z, highest z, thickest allowed layer) triples sorted by lowest
+    then highest z. Each layer is as thick as the faces it crosses allow,
+    within the limits."""
+    count = len(faces)
+    first = limits["first"]
+    min_h, max_h = limits["min"], limits["max"]
+    profile = [0.0, first, first, first]
+    z = first
+    previous = None
+    # First face that still reaches above z; faces before it are below
+    # the current layer.
+    current = 0
+    while z + _ADAPTIVE_EPSILON < top:
+        height = max_h
+        i = current
+        hit = False
+        # Faces the bottom of this layer cuts through.
+        while i < count:
+            lo, hi, limit = faces[i]
+            if lo >= z:
+                break
+            if hi <= z:
+                i += 1
+                continue
+            if not hit:
+                hit = True
+                current = i
+            # A face that only touches the layer would ask for a
+            # needlessly thin one.
+            if hi >= z + _ADAPTIVE_EPSILON:
+                height = min(height, limit)
+            i += 1
+        height = max(height, min_h)
+        # Faces that start inside the layer: follow their slope, or stop
+        # the layer right under them.
+        if height > min_h:
+            while i < count:
+                lo, hi, limit = faces[i]
+                gap = lo - z
+                if gap >= height:
+                    break
+                if hi >= z + _ADAPTIVE_EPSILON:
+                    if limit < gap:
+                        height = gap
+                    elif limit < height:
+                        height = limit
+                i += 1
+            height = max(height, min_h)
+        # No sudden change between neighbours; the layer above the first
+        # one is free, as with equal layers.
+        if previous is not None:
+            height = max(previous - _ADAPTIVE_MAX_STEP,
+                         min(previous + _ADAPTIVE_MAX_STEP, height))
+        profile.append(z)
+        profile.append(height)
+        previous = height
+        z += height
+    gap = top - profile[-2]
+    if gap > 0:
+        profile.append(top)
+        profile.append(max(min_h, min(max_h, gap)))
+    return profile
+
+
+def _height_at(profile: list, z: float) -> float:
+    """The profile's height at z: straight lines between its points."""
+    i = 0
+    n = len(profile)
+    while i + 2 < n and z >= profile[i + 2]:
+        i += 2
+    if i + 2 >= n:
+        return profile[i + 1]
+    z1, h1 = profile[i], profile[i + 1]
+    z2, h2 = profile[i + 2], profile[i + 3]
+    return h1 + (h2 - h1) * ((z - z1) / (z2 - z1))
+
+
+def _planned_layers(profile: list, top: float, limits: dict) -> list:
+    """The top of each layer OrcaSlicer makes from a profile
+    (generate_object_layers in Slicing.cpp)."""
+    first, min_h = limits["first"], limits["min"]
+    out = [first]
+    z = first
+    while True:
+        if z + 0.5 * min_h >= top:
+            break
+        height = _height_at(profile, z + 0.5 * min_h)
+        if z + 0.5 * height >= top:
+            break
+        z += height
+        out.append(z)
+    return out
+
+
+def _profile_up_to(profile: list, breaks: list, top: float) -> list:
+    """The shared profile cut for an object that ends at `top`. Objects on
+    one plate must agree point by point where they overlap, or OrcaSlicer
+    refuses the prime tower; `breaks` are the tops of all the shorter
+    objects, so each of them ends on a point every taller one also has."""
+    out: list = []
+    cuts = sorted(b for b in breaks if b <= top)
+    c = 0
+    i = 0
+    n = len(profile)
+    while i < n:
+        while c < len(cuts) and cuts[c] < profile[i]:
+            out.append(cuts[c])
+            out.append(_height_at(profile, cuts[c]))
+            c += 1
+        if profile[i] > top:
+            break
+        out.append(profile[i])
+        out.append(profile[i + 1])
+        i += 2
+    while c < len(cuts):
+        out.append(cuts[c])
+        out.append(_height_at(profile, cuts[c]))
+        c += 1
+    return out
+
+
+def _apply_transform(t: list, x: float, y: float, z: float) -> tuple:
+    """Apply a 3MF transform to a point, in this module's column-vector
+    convention (same formula as _transform_bbox)."""
+    return (
+        t[0] * x + t[1] * y + t[2] * z + t[3],
+        t[4] * x + t[5] * y + t[6] * z + t[7],
+        t[8] * x + t[9] * y + t[10] * z + t[11],
+    )
+
+
+def _compose_transform(a: list, b: list) -> list:
+    """The transform that applies `a` first, then `b`, in the same
+    convention as _apply_transform."""
+    out = [0.0] * 12
+    for r in range(3):
+        for c in range(3):
+            out[r * 4 + c] = sum(b[r * 4 + k] * a[k * 4 + c] for k in range(3))
+        out[r * 4 + 3] = (sum(b[r * 4 + k] * a[k * 4 + 3] for k in range(3))
+                          + b[r * 4 + 3])
+    return out
+
+
+def _attr_local(el, name: str):
+    """Attribute value by local name: 3MF production attributes are
+    namespaced (p:path arrives as '{.../production/2015/06}path')."""
+    v = el.get(name)
+    if v is not None:
+        return v
+    suffix = "}" + name
+    for k, val in el.attrib.items():
+        if k.endswith(suffix):
+            return val
+    return None
+
+
+def _parse_model_objects(root) -> dict:
+    """object id -> {"mesh": (vertices, triangles) | None, "components":
+    [(path, objectid, transform)]} for one .model document. Component
+    paths are normalized (leading '/' stripped) to match ZIP member
+    names."""
+    objects: dict = {}
+    for obj in root.iter():
+        if _local(obj.tag) != "object":
+            continue
+        oid = obj.get("id")
+        if oid is None:
+            continue
+        mesh = None
+        components: list = []
+        for child in obj:
+            kind = _local(child.tag)
+            if kind == "mesh":
+                verts: list = []
+                tris: list = []
+                for el in child.iter():
+                    lk = _local(el.tag)
+                    if lk == "vertex":
+                        try:
+                            verts.append((float(el.get("x")), float(el.get("y")),
+                                          float(el.get("z"))))
+                        except (TypeError, ValueError):
+                            verts.append((0.0, 0.0, 0.0))
+                    elif lk == "triangle":
+                        try:
+                            tris.append((int(el.get("v1")), int(el.get("v2")),
+                                         int(el.get("v3"))))
+                        except (TypeError, ValueError):
+                            continue
+                mesh = (verts, tris)
+            elif kind == "components":
+                for comp in child:
+                    if _local(comp.tag) != "component":
+                        continue
+                    path = _attr_local(comp, "path")
+                    components.append((
+                        path.lstrip("/") if path else None,
+                        comp.get("objectid") or "",
+                        _parse_transform(comp.get("transform")),
+                    ))
+        objects[oid] = {"mesh": mesh, "components": components}
+    return objects
+
+
+_SETTINGS_OBJECT_RE = re.compile(r'<object id="(\d+)">([\s\S]*?)</object>')
+_SETTINGS_PART_RE = re.compile(r'<part id="(\d+)"([^>]*)>([\s\S]*?)</part>')
+_SETTINGS_PLATE_RE = re.compile(r"<plate>[\s\S]*?</plate>")
+_SETTINGS_INSTANCE_RE = re.compile(r"<model_instance>([\s\S]*?)</model_instance>")
+_SUBTYPE_RE = re.compile(r'subtype="([^"]*)"')
+
+
+def _parse_settings_objects(config: str) -> dict:
+    """object id -> {"parts": {part id: {"solid": bool}}} from
+    model_settings.config. Only part solidity matters for layer heights
+    (negative parts, modifiers and support blockers/enforcers do not
+    print); extruder assignment does not affect the profile."""
+    objects: dict = {}
+    for m in _SETTINGS_OBJECT_RE.finditer(config):
+        parts: dict = {}
+        for p in _SETTINGS_PART_RE.finditer(m.group(2)):
+            sm = _SUBTYPE_RE.search(p.group(2))
+            subtype = sm.group(1) if sm else "normal_part"
+            parts[p.group(1)] = {"solid": subtype == "normal_part"}
+        objects[m.group(1)] = {"parts": parts}
+    return objects
+
+
+def _parse_settings_plates(config: str, items: list) -> dict:
+    """plater_id -> [build item indices] from model_settings.config. The
+    nth build item of an object is its nth instance."""
+    plates: dict = {}
+    for block_m in _SETTINGS_PLATE_RE.finditer(config):
+        block = block_m.group(0)
+        pid_m = re.search(r'key="plater_id" value="(\d+)"', block)
+        index = int(pid_m.group(1)) if pid_m else len(plates) + 1
+        picked: list = []
+        for inst in _SETTINGS_INSTANCE_RE.finditer(block):
+            body = inst.group(1)
+            oid_m = re.search(r'key="object_id" value="(\d+)"', body)
+            if not oid_m:
+                continue
+            iid_m = re.search(r'key="instance_id" value="(\d+)"', body)
+            instance = int(iid_m.group(1)) if iid_m else 0
+            matches = [i for i, it in enumerate(items)
+                       if it["objectid"] == oid_m.group(1)]
+            if instance < len(matches):
+                picked.append(matches[instance])
+        plates[index] = picked
+    return plates
+
+
+def _walk_item(objects: dict, item: dict, parts: dict):
+    """Yield (mesh, world_transform) for a build item: its own mesh plus
+    each solid component part's mesh, transforms composed component-then-
+    item. Bambu numbers parts like the sub-objects they come from."""
+    top = objects.get(f"#{item['objectid']}")
+    if top is None:
+        return
+    if top["mesh"] is not None:
+        yield top["mesh"], item["transform"]
+    for path, sub_id, comp_t in top["components"]:
+        part = parts.get(sub_id)
+        if part is not None and not part["solid"]:
+            continue
+        sub = objects.get(f"{path or ''}#{sub_id}")
+        if sub is None or sub["mesh"] is None:
+            continue
+        yield sub["mesh"], _compose_transform(comp_t, item["transform"])
+
+
+def _collect_plate_geometry(zin: zipfile.ZipFile, plater_id: int, limits: dict):
+    """Faces, object tops and object order for one plate of a 3MF.
+
+    Returns (faces, tops, order): faces is the unsorted list of (lowest z,
+    highest z, thickest allowed layer) triples for slope-limiting faces on
+    the plate; tops maps object id -> world-space top z, measured on the
+    object's first build item (as OrcaSlicer measures it); order lists
+    object ids in first-build-item order (OrcaSlicer's object numbering).
+    Returns None when the archive has no build items.
+    """
+    names = set(zin.namelist())
+    config = ""
+    if "Metadata/model_settings.config" in names:
+        config = _read_zip_member(
+            zin, "Metadata/model_settings.config").decode("utf-8", "replace")
+    root = _parse_model_xml(_read_zip_member(zin, "3D/3dmodel.model"))
+    objects: dict = {}
+    for oid, d in _parse_model_objects(root).items():
+        objects[f"#{oid}"] = d
+    # Component files the root document points to (one level of nesting,
+    # as in Bambu/Orca projects).
+    paths = set()
+    for d in list(objects.values()):
+        for path, _oid, _t in d["components"]:
+            if path:
+                paths.add(path)
+    for p in sorted(paths):
+        if p not in names:
+            continue
+        sub_root = _parse_model_xml(_read_zip_member(zin, p))
+        for oid, d in _parse_model_objects(sub_root).items():
+            objects[f"{p}#{oid}"] = d
+
+    items: list = []
+    for el in root.iter():
+        if _local(el.tag) != "build":
+            continue
+        for item_el in el:
+            if _local(item_el.tag) != "item":
+                continue
+            items.append({
+                "objectid": item_el.get("objectid") or "",
+                "transform": _parse_transform(item_el.get("transform")),
+            })
+        break
+    if not items:
+        return None
+
+    settings_objects = _parse_settings_objects(config)
+    plates = _parse_settings_plates(config, items)
+    listed = plates.get(plater_id) if plater_id > 0 else None
+    picked = listed if listed else list(range(len(items)))
+    picked_set = set(picked)
+    first_item: dict = {}
+    for i, it in enumerate(items):
+        first_item.setdefault(it["objectid"], i)
+    on_plate = {items[i]["objectid"] for i in picked}
+    indices = picked_set | {first_item[oid] for oid in on_plate}
+
+    tops: dict = {}
+    raw: list = []
+    base, max_h = limits["base"], limits["max"]
+    for i in indices:
+        item = items[i]
+        oid = item["objectid"]
+        measures = first_item.get(oid) == i
+        shapes = i in picked_set
+        parts = settings_objects.get(oid, {}).get("parts", {})
+        for mesh, world_t in _walk_item(objects, item, parts):
+            verts, tris = mesh
+            for a, b, c in tris:
+                if a >= len(verts) or b >= len(verts) or c >= len(verts):
+                    continue
+                pts = [_apply_transform(world_t, *verts[a]),
+                       _apply_transform(world_t, *verts[b]),
+                       _apply_transform(world_t, *verts[c])]
+                zs = (pts[0][2], pts[1][2], pts[2][2])
+                lo, hi = min(zs), max(zs)
+                if measures and hi > tops.get(oid, float("-inf")):
+                    tops[oid] = hi
+                if not shapes:
+                    continue
+                ux, uy, uz = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1],
+                              pts[1][2] - pts[0][2])
+                vx, vy, vz = (pts[2][0] - pts[0][0], pts[2][1] - pts[0][1],
+                              pts[2][2] - pts[0][2])
+                nx, ny, nz = (uy * vz - uz * vy, uz * vx - ux * vz,
+                              ux * vy - uy * vx)
+                length = math.sqrt(nx * nx + ny * ny + nz * nz)
+                if length == 0:
+                    continue
+                limit = _height_for_slope(math.hypot(nx, ny) / length,
+                                          abs(nz) / length, base)
+                # A face that allows the thickest layer never changes
+                # the result.
+                if limit < max_h:
+                    raw.append((lo, hi, limit))
+    order = list(first_item.keys())
+    return raw, tops, order
+
+
+def write_adaptive_3mf(src: Path, dest: Path, plate: int, limits: dict) -> dict | None:
+    """Copy `src` to `dest` with an adaptive layer-height profile embedded
+    for the objects on `plate` (0-based, as in the jobs DB). Returns the
+    plan {"min", "max", "layers", "fixed_count"}, or None when there is
+    nothing to adapt."""
+    with zipfile.ZipFile(src) as zin:
+        if "3D/3dmodel.model" not in zin.namelist():
+            return None
+        collected = _collect_plate_geometry(zin, plate + 1, limits)
+        if collected is None:
+            return None
+        faces, tops, order = collected
+        if not tops:
+            return None
+        top = max(tops.values())
+        if not math.isfinite(top) or top <= limits["first"] + _ADAPTIVE_EPSILON:
+            return None
+        faces.sort(key=lambda f: (f[0], f[1]))
+        profile = _adaptive_profile(faces, top, limits)
+        breaks = sorted({t for t in tops.values() if t < top})
+        lines = []
+        for oid in order:
+            if oid not in tops:
+                continue
+            pts = _profile_up_to(profile, breaks, tops[oid])
+            body = ";".join(f"{v:.6f}" for v in pts)
+            lines.append(f"object_id={order.index(oid) + 1}|{body}")
+        if not lines:
+            return None
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zout:
+            for n in zin.namelist():
+                if n == LAYER_HEIGHTS_PROFILE:
+                    continue
+                zout.writestr(n, _read_zip_member(zin, n))
+            zout.writestr(LAYER_HEIGHTS_PROFILE, "\n".join(lines) + "\n")
+    layers = _planned_layers(profile, top, limits)
+    heights = [layers[i + 1] - layers[i] for i in range(len(layers) - 1)]
+    return {
+        "min": min(heights) if heights else limits["base"],
+        "max": max(heights) if heights else limits["base"],
+        "layers": layers,
+        "fixed_count": 1 + max(0, math.ceil(
+            (top - limits["first"]) / limits["base"] - 0.5)),
+    }
+
+
+def _profile_float(value) -> float | None:
+    """First numeric value of a profile setting (settings may be stored
+    per-extruder as a list, or as a plain string/number)."""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _adaptive_limits(process_profile_path: str) -> dict | None:
+    """Layer limits for the adaptive profile, read from the job's final
+    process profile (so the first-layer-height override is honored) plus
+    the machine profile's nozzle minimum. None when the profile carries
+    no usable layer heights."""
+    try:
+        proc = json.loads(Path(process_profile_path).read_text())
+    except Exception:
+        return None
+    base = _profile_float(proc.get("layer_height"))
+    first = _profile_float(proc.get("initial_layer_print_height"))
+    if first is None:
+        first = base
+    if not base or not first or base <= 0 or first <= 0:
+        return None
+    nozzle_min = None
+    try:
+        machine = json.loads(Path(MACHINE_PROFILE).read_text())
+        nozzle_min = _profile_float(machine.get("min_layer_height"))
+    except Exception:
+        pass
+    if not nozzle_min or nozzle_min <= 0:
+        nozzle_min = 0.08
+    return {"first": first, "base": base,
+            "min": min(nozzle_min, base), "max": base}
+
+
+def _profile_with_tree_hybrid(job_dir: Path, proc_profile: str) -> str:
+    """Return the process profile path to slice with, patching
+    support_style to tree_hybrid in a job-dir copy when tree supports are
+    on: OrcaSlicer refuses variable layer heights with its default
+    organic tree supports. The shared profile is never mutated; returns
+    the original path when no patch is needed."""
+    try:
+        data = json.loads(Path(proc_profile).read_text())
+    except Exception as exc:
+        raise RuntimeError(
+            f"could not read process profile {proc_profile}: {exc}") from exc
+    if str(data.get("enable_support", "0")) != "1":
+        return proc_profile
+    if "tree" not in str(data.get("support_type", "")).lower():
+        return proc_profile
+    if str(data.get("support_style", "")) == "tree_hybrid":
+        return proc_profile
+    data["support_style"] = "tree_hybrid"
+    out = job_dir / "process_adaptive.json"
+    out.write_text(json.dumps(data, indent=2))
+    return str(out)
+
+
+_Z_MARKER_RE = re.compile(r"^;Z:([\d.]+)", re.M)
+
+
+def layers_applied(gcode_path: Path, plan: dict) -> bool:
+    """Whether the sliced G-code has the planned layers. OrcaSlicer drops
+    a profile without a word when it does not end at the object's top,
+    and then slices equal layers. When the G-code carries no ;Z: markers
+    at all there is nothing to check against and the plan is assumed
+    applied (the check is best-effort, not a gate)."""
+    text = Path(gcode_path).read_text(encoding="utf-8", errors="replace")
+    sliced = sorted(float(m.group(1)) for m in _Z_MARKER_RE.finditer(text))
+    if not sliced:
+        return True
+    layers = plan["layers"]
+    found = 0
+    s = 0
+    for z in layers:
+        while s < len(sliced) and sliced[s] < z - 0.002:
+            s += 1
+        if s < len(sliced) and abs(sliced[s] - z) <= 0.002:
+            found += 1
+    return found >= 0.9 * len(layers)
+
+
 # ------------------------------------------------------------------ slicing
 
 def run_slice(job_dir, input_path, plate, filament_paths, process_profile=None):
@@ -1021,6 +1563,10 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
     except (ValueError, TypeError, IndexError, KeyError):
         overrides = {}
     first_layer_temp = overrides.pop("first_layer_temp", None)
+    # Adaptive layer height (v1.0.23) is likewise not a process-profile
+    # key: it is handled below by embedding a layer-height profile in the
+    # 3MF, so it is split out here too.
+    adaptive_layers = bool(overrides.pop("adaptive_layer_height", False))
     first_layer_check = False
     try:
         first_layer_check = bool(row["first_layer_check"])
@@ -1113,6 +1659,51 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
         _fail(conn, job_id, f"Could not apply slicer overrides: {exc}", "slice_failed")
         return
 
+    # Adaptive layer height (v1.0.23): compute the profile from the final
+    # geometry (post sanitize/scale/copies) and embed it in a copy of the
+    # 3MF. Any failure falls back to a normal fixed-height slice -- the
+    # toggle is an enhancement, never a reason to fail the print -- but
+    # the fallback is always logged. STL/OBJ inputs have no 3MF to carry
+    # the profile, so the toggle is a logged no-op for them.
+    layer_plan = None
+    if adaptive_layers:
+        if input_path.suffix.lower() != ".3mf":
+            _append_log(conn, job_id, "info",
+                        "Adaptive layer height needs a 3MF model; slicing "
+                        "this job with fixed layer heights.")
+        else:
+            try:
+                limits = _adaptive_limits(proc_profile)
+                if limits is None:
+                    _append_log(conn, job_id, "warning",
+                                "Adaptive layer height: could not read layer "
+                                "heights from the process profile; slicing "
+                                "with fixed layer heights.")
+                else:
+                    adapted = job_dir / "model_adaptive.3mf"
+                    layer_plan = write_adaptive_3mf(
+                        input_path, adapted, plate, limits)
+                    if layer_plan is None:
+                        _append_log(conn, job_id, "info",
+                                    "Adaptive layer height: nothing to adapt "
+                                    "in this model; slicing with fixed layer "
+                                    "heights.")
+                    else:
+                        proc_profile = _profile_with_tree_hybrid(
+                            job_dir, proc_profile)
+                        input_path = adapted
+                        _set(conn, job_id, input_path=str(adapted))
+                        _append_log(conn, job_id, "info",
+                                    "Adaptive layer heights: "
+                                    f"{layer_plan['min']:.2f}–{layer_plan['max']:.2f} mm, "
+                                    f"{len(layer_plan['layers'])} layers instead of "
+                                    f"{layer_plan['fixed_count']}.")
+            except Exception as exc:
+                layer_plan = None
+                _append_log(conn, job_id, "warning",
+                            f"Adaptive layer height failed ({exc}); slicing "
+                            "with fixed layer heights.")
+
     ok, output, gcode, returncode = run_slice(
         job_dir, input_path, plate, filament_paths,
         process_profile=proc_profile)
@@ -1126,6 +1717,16 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
     if status_row is None or status_row["status"] != "slicing":
         _set(conn, job_id, claimed_by=None)
         return
+
+    if ok and gcode is not None and layer_plan is not None:
+        try:
+            if not layers_applied(gcode, layer_plan):
+                _append_log(conn, job_id, "warning",
+                            "Adaptive layer height: the slicer did not apply "
+                            "the layer-height profile; this print uses fixed "
+                            "layer heights.")
+        except Exception:
+            pass  # best-effort verification; never fail a good slice over it
 
     if ok and gcode is not None:
         try:
