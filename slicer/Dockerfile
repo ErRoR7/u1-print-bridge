@@ -40,6 +40,17 @@
 # shares a Y band with an object printed after it. Same profile
 # mechanism (sparse-checkout at the tag); validate via Tower test
 # slice after deploy.
+# Bumped 2026-11-30 to v2.5.3 (bridge v1.0.24): maintenance update on
+# 2.5.2, asset name VERIFIED via release download HEAD 200
+# (OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.3.AppImage, released
+# 2026-11-28). Fixes a crash slicing projects with unsmoothed adaptive
+# layer heights (directly relevant to the bridge's v1.0.23 adaptive
+# feature), a G-code export hang with Staggered inner seams, a CLI bug
+# that dropped objects when the bed size changed, and slow slicing of
+# assemblies with one large flat part. Snapmaker profile tree at
+# v2.5.3 is byte-identical to v2.5.2 (verified by diffing the sparse
+# checkouts) -- no U1 profile change. Same profile mechanism;
+# validate via Tower test slice after deploy.
 # 2.5.0 PROFILE CHANGE (2026-11-09): the AppImage no longer ships vendor
 # profile JSONs — resources/profiles/<vendor>/ holds assets only, and the
 # presets live in binary .opc caches (see docs/HLSD/preset-cache.md).
@@ -59,9 +70,9 @@
 #   profiles: squashfs-root/resources/profiles/Snapmaker/{machine,process,filament}/
 FROM python:3.12-slim
 
-ARG ORCA_VERSION=2.5.2
-ARG ORCA_TAG=v2.5.2
-ARG ORCA_ASSET=OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.2.AppImage
+ARG ORCA_VERSION=2.5.3
+ARG ORCA_TAG=v2.5.3
+ARG ORCA_ASSET=OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.3.AppImage
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

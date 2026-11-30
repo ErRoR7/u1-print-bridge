@@ -6,6 +6,20 @@ tap Start print. No slicer knowledge needed.
 
 ## Changelog
 
+### v1.0.24 — OrcaSlicer 2.5.3 (2026-11-30)
+
+- **Slicer upgrade:** OrcaSlicer 2.5.2 → 2.5.3 (maintenance release,
+  2026-11-28). Fixes a crash slicing projects with unsmoothed adaptive
+  layer heights — directly relevant to the bridge's v1.0.23 adaptive
+  layer-height feature — a G-code export hang with Staggered inner
+  seams, a CLI bug that dropped objects when the bed size changed,
+  and slow slicing of assemblies with one large flat part among many
+  small ones. The Snapmaker profile tree at v2.5.3 is byte-identical
+  to v2.5.2 (verified by diff), so no U1 profile change. Same profile
+  mechanism as 2.5.x (sparse-checkout from the v2.5.3 tag); validate
+  with a Tower test slice after deploy.
+- Frontend asset versions bumped to 1.0.24.
+
 ### v1.0.23 — Adaptive layer height (2026-11-28)
 
 - **New per-job override: adaptive layer height.** A checkbox in "More
