@@ -135,7 +135,7 @@ def send(
         return False
     from pathlib import Path
 
-    headers = {"Title": title, "Priority": str(priority)}
+    headers = {"Title": " ".join(title.splitlines()).strip(), "Priority": str(priority)}
     if tags:
         headers["Tags"] = ",".join(tags)
     if click:
@@ -144,7 +144,8 @@ def send(
     try:
         attach = Path(attach_path) if attach_path else None
         if attach is not None and attach.is_file():
-            headers["Message"] = body.encode("utf-8")[:4096].decode("utf-8", "replace")
+            single_line_body = " ".join(body.splitlines()).strip()
+            headers["Message"] = single_line_body.encode("utf-8")[:4096].decode("utf-8", "replace")
             headers["Filename"] = attach.name
             resp = httpx.put(url, content=attach.read_bytes(),
                              headers=headers, timeout=max(timeout, 30.0))

@@ -939,13 +939,16 @@
       render.alt = "";
       render.style.display = "none";
       var cmap = m.plan.map(function (p, i) {
-        // Color that will print = the chosen spool's color (Spoolman record),
-        // falling back to the model's required color. Keyed by PHYSICAL
-        // toolhead: the slicer rewrites G-code T-commands to the picks.
-        var hx = (p.spool && p.spool.color_hex) || p.required_hex;
+        // Color that will print = what's loaded on the selected toolhead
+        // (Spoolman spool color first, then printer color), falling back to
+        // the model's required color. Keyed by PHYSICAL toolhead.
+        var thIdx = m.toolSel[String(i)];
+        var entry = toolheadEntry(thIdx);
+        var hx = (entry && ((entry.spool && entry.spool.color_hex) || entry.color_hex))
+          || (p.spool && p.spool.color_hex) || p.required_hex;
         hx = String(hx || "").replace("#", "").toUpperCase();
         if (!/^[0-9A-F]{6}$/.test(hx)) hx = "808080";
-        return m.toolSel[String(i)] + ":" + hx;
+        return thIdx + ":" + hx;
       }).join(",");
       render.onload = function () { renderMsg.remove(); render.style.display = ""; };
       render.onerror = function () { renderWrap.remove(); };
@@ -958,9 +961,10 @@
       m.plan.forEach(function (p, i) {
         var thIdx = m.toolSel[String(i)];
         var entry = toolheadEntry(thIdx);
-        // Spoolman spool color first (authoritative); printer color fallback.
-        var spool = p.spool || (entry && entry.spool);
-        var loadedHex = (spool && spool.color_hex) || (entry && entry.color_hex);
+        // Selected toolhead's spool color first (authoritative), then printer
+        // color, falling back to the initial plan snapshot only if unknown.
+        var loadedHex = (entry && ((entry.spool && entry.spool.color_hex) || entry.color_hex))
+          || (p.spool && p.spool.color_hex);
         var row = el("div", "preview-row");
         var need = el("div", "preview-side");
         var nsw = el("span", "swatch");
@@ -1007,7 +1011,7 @@
     if (!m) return;
     var sf = scaleFactors();
     var gscale = (sf.x || 1) * (sf.y || 1) * (sf.z || 1) * (m.copies || 1);
-    document.querySelectorAll("#modal-slots .row-grams").forEach(function (sp) {
+    document.querySelectorAll("#modal-preview .row-grams").forEach(function (sp) {
       var base = parseFloat(sp.getAttribute("data-base-grams")) || 0;
       sp.textContent = " \u00B7 ~" + (base * gscale).toFixed(1) + " g max";
     });
@@ -1070,8 +1074,23 @@
       // propagate the changed axis to the others; find which one changed
       var changed = ["x", "y", "z"].filter(function (ax) { return vals[ax] !== m.scale[ax]; });
       var src = changed.length ? changed[changed.length - 1] : "x";
-      m.scale.x = m.scale.y = m.scale.z = vals[src];
-      $("#scale-x").value = $("#scale-y").value = $("#scale-z").value = vals[src];
+      var d = m.job.dimensions;
+      if (m.scale.mode === "mm" && d && d[src] > 0) {
+        var raw = parseFloat(vals[src]);
+        m.scale[src] = vals[src];
+        if (!isNaN(raw)) {
+          var ratio = raw / d[src];
+          ["x", "y", "z"].forEach(function (ax) {
+            if (ax !== src) {
+              m.scale[ax] = String(Math.round(d[ax] * ratio * 10) / 10);
+              $("#scale-" + ax).value = m.scale[ax];
+            }
+          });
+        }
+      } else {
+        m.scale.x = m.scale.y = m.scale.z = vals[src];
+        $("#scale-x").value = $("#scale-y").value = $("#scale-z").value = vals[src];
+      }
     } else {
       m.scale.x = vals.x; m.scale.y = vals.y; m.scale.z = vals.z;
     }
@@ -1211,23 +1230,30 @@
       var slotKey = String(p.slot !== undefined && p.slot !== null ? p.slot : i);
       slotToolheads[slotKey] = m.toolSel[String(i)];
     });
-    var r = await apiJson("/api/jobs/" + encodeURIComponent(m.job.id) + "/confirm", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slot_spools: {},
-        slot_toolheads: slotToolheads,
-        plate: m.plate || 0,
-        scale: scaleFactors(),
-        copies: Math.min(Math.max(parseInt(m.copies, 10) || 1, 1), 25),
-        quality: $("#quality-select") ? $("#quality-select").value : "standard",
-        timelapse: !!($("#timelapse-check") && $("#timelapse-check").checked),
-        supports: $("#supports-select") ? $("#supports-select").value : "model",
-        overrides: collectOverrides(),
-        first_layer_check: !!($("#first-layer-check") && $("#first-layer-check").checked)
-      })
-    });
-    confirmStart.disabled = false;
+    var r;
+    try {
+      r = await apiJson("/api/jobs/" + encodeURIComponent(m.job.id) + "/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slot_spools: {},
+          slot_toolheads: slotToolheads,
+          plate: m.plate || 0,
+          scale: scaleFactors(),
+          copies: Math.min(Math.max(parseInt(m.copies, 10) || 1, 1), 25),
+          quality: $("#quality-select") ? $("#quality-select").value : "standard",
+          timelapse: !!($("#timelapse-check") && $("#timelapse-check").checked),
+          supports: $("#supports-select") ? $("#supports-select").value : "model",
+          overrides: collectOverrides(),
+          first_layer_check: !!($("#first-layer-check") && $("#first-layer-check").checked)
+        })
+      });
+    } catch (e) {
+      setError(modalError, e.message || "Couldn't reach the bridge. Please try again.");
+      return;
+    } finally {
+      confirmStart.disabled = false;
+    }
     if (r.status === 202 || r.ok) {
       closeModal();
       refreshSpools();

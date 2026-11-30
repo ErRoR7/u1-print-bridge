@@ -585,7 +585,7 @@ def confirm_job(job_id: str, body: dict):
         palette = json.loads(row["palette_json"] or "[]")
         n_slots = len(palette)
         plate = body.get("plate", 0)
-        if not isinstance(plate, int) or not (0 <= plate < row["plates"]):
+        if isinstance(plate, bool) or not isinstance(plate, int) or not (0 <= plate < row["plates"]):
             raise HTTPException(422, f"plate must be an int in 0..{row['plates'] - 1}")
         slot_spools = body.get("slot_spools") or {}
         # The frontend always sends {} here: it maps palette slots to
@@ -605,7 +605,7 @@ def confirm_job(job_id: str, body: dict):
         for k, v in slot_toolheads.items():
             if not (isinstance(k, str) and k.isdigit() and 0 <= int(k) < n_slots):
                 raise HTTPException(422, f"unknown palette slot: {k!r}")
-            if not isinstance(v, int) or not (0 <= v <= 3):
+            if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= 3):
                 raise HTTPException(422, f"toolhead for slot {k} must be 0..3")
         if n_slots > 1 and not slot_toolheads:
             # Stale frontend (pre-v1.0.9 JS) that doesn't send the toolhead
@@ -616,7 +616,7 @@ def confirm_job(job_id: str, body: dict):
                 raise HTTPException(422, f"unknown palette slot: {k!r}")
             if v is None:
                 continue  # unassigned slot: allowed, means "no spool chosen"
-            if not isinstance(v, int):
+            if isinstance(v, bool) or not isinstance(v, int):
                 raise HTTPException(422, f"spool id for slot {k} must be an int")
         # Drop unassigned (null) slots before storing.
         slot_spools = {k: v for k, v in slot_spools.items() if v is not None}
@@ -626,7 +626,13 @@ def confirm_job(job_id: str, body: dict):
         if not isinstance(scale, dict):
             raise HTTPException(422, "scale must be an object like {\"x\": 1, \"y\": 1, \"z\": 1}")
         try:
-            scale = {ax: float(scale.get(ax, 1.0)) for ax in ("x", "y", "z")}
+            parsed_scale = {}
+            for ax in ("x", "y", "z"):
+                raw_ax = scale.get(ax, 1.0)
+                if isinstance(raw_ax, bool):
+                    raise TypeError("bool")
+                parsed_scale[ax] = float(raw_ax)
+            scale = parsed_scale
         except (TypeError, ValueError):
             raise HTTPException(422, "scale axes must be numbers")
         if any(not (0.1 <= v <= 10.0) for v in scale.values()):
@@ -685,17 +691,11 @@ def confirm_job(job_id: str, body: dict):
                 content={"detail": "Printer is busy", "printer_state": pstate},
             )
 
-        try:
-            db.set_status(c, job_id, "slicing")
-        except db.InvalidTransitionError as exc:
-            raise HTTPException(409, str(exc))
         # Refresh the plan's per-slot filament snapshots from the PRINTER's
-        # live toolhead state (not Spoolman). The user maps palette slots to
-        # physical toolheads; we read what the printer reports is actually
-        # loaded there (color + material) and the slicer builds filament
-        # profiles from that. Spoolman is no longer in the critical path.
-        # Slots without a toolhead mapping keep spool=None -> the slicer
-        # falls back to the plan's required color/material.
+        # live toolhead state (not Spoolman) BEFORE transitioning to "slicing":
+        # the slicer worker polls for status='slicing' AND claimed_by IS NULL,
+        # so all confirmed settings must be committed before the job becomes
+        # claimable (and claimed_by must never be cleared after slicing starts).
         try:
             printer_heads = moonraker.toolhead_filaments(config.PRINTER_URL) or []
         except Exception:
@@ -721,6 +721,10 @@ def confirm_job(job_id: str, body: dict):
                       supports_mode=supports,
                       overrides_json=json.dumps(overrides),
                       first_layer_check=1 if first_layer_check else 0)
+        try:
+            db.set_status(c, job_id, "slicing")
+        except db.InvalidTransitionError as exc:
+            raise HTTPException(409, str(exc))
         db.append_log(c, job_id, "info",
                       f"Confirmed: plate {plate + 1}, toolheads {slot_toolheads}. Queued for slicing.")
         return {"job": _job_dict(db.get_job(c, job_id))}

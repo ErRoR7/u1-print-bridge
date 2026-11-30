@@ -141,10 +141,25 @@ def list_jobs(conn: sqlite3.Connection, limit: int = 100) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+_JOB_COLUMNS = frozenset({
+    "title", "source_url", "source_type", "status", "claimed_by",
+    "created_at", "updated_at", "input_path", "gcode_path", "plate", "plates",
+    "thumbnail_path", "palette_json", "plan_json", "slot_spools_json",
+    "slot_toolheads_json", "estimates_json", "progress", "printer_state",
+    "error", "error_code", "log_json", "dimensions_json", "scale_json",
+    "copies", "file_id", "quality", "timelapse", "final_snapshot_path",
+    "timelapse_path", "supports_mode", "overrides_json", "first_layer_check",
+    "first_layer_checked", "first_layer_pending", "first_layer_snapshot_path",
+})
+
+
 def update_job(conn: sqlite3.Connection, job_id: str, **fields) -> None:
     """Update arbitrary job columns (no transition validation)."""
     if not fields:
         return
+    bad = set(fields) - _JOB_COLUMNS
+    if bad:
+        raise ValueError(f"unknown job column(s): {sorted(bad)}")
     fields["updated_at"] = _now()
     cols = ", ".join(f"{k}=?" for k in fields)
     conn.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*fields.values(), job_id))

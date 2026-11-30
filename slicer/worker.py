@@ -1603,7 +1603,6 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
             clean = job_dir / "model_sanitized.3mf"
             sanitize_3mf(input_path, clean)
             input_path = clean
-            _set(conn, job_id, input_path=str(clean))
             _append_log(conn, job_id, "info",
                         "Sanitized 3MF (stripped foreign metadata/project config).")
         except Exception as exc:
@@ -1628,14 +1627,12 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
                 scaled = job_dir / "model_scaled.3mf"
                 scale_3mf(input_path, scaled, scale["x"], scale["y"], scale["z"])
                 input_path = scaled
-                _set(conn, job_id, input_path=str(scaled))
                 _append_log(conn, job_id, "info",
                             f"Scaled model to {scale['x']:.0%} x {scale['y']:.0%} x {scale['z']:.0%}.")
             if copies > 1:
                 duped = job_dir / "model_copies.3mf"
                 info = arrange_copies(input_path, duped, int(copies))
                 input_path = duped
-                _set(conn, job_id, input_path=str(duped))
                 _append_log(conn, job_id, "info",
                             f"Arranged {copies} copies "
                             f"({info['cols']}x{info['rows']} grid).")
@@ -1692,7 +1689,6 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
                         proc_profile = _profile_with_tree_hybrid(
                             job_dir, proc_profile)
                         input_path = adapted
-                        _set(conn, job_id, input_path=str(adapted))
                         _append_log(conn, job_id, "info",
                                     "Adaptive layer heights: "
                                     f"{layer_plan['min']:.2f}–{layer_plan['max']:.2f} mm, "

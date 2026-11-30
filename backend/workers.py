@@ -389,11 +389,11 @@ def _format_duration(seconds: float | None) -> str:
     return f"{h}h {m}m" if h else f"{m}m"
 
 
-def _filament_check(conn, job_id: str, row) -> str | None:
+def _filament_check(conn, job_id: str, row) -> tuple[str, dict] | None:
     """Read-only filament sufficiency check vs slice estimates.
 
-    Returns an error string when a planned spool cannot cover the estimate,
-    else None. Spoolman is only READ here.
+    Returns (error_string, ntfy_extra) when a planned spool cannot cover the
+    estimate, else None. Spoolman is only READ here.
     """
     estimates = json.loads(row["estimates_json"] or "null") if row["estimates_json"] else None
     if not estimates:
@@ -427,10 +427,19 @@ def _filament_check(conn, job_id: str, row) -> str | None:
         if not isinstance(remaining, (int, float)):
             continue  # no Spoolman remaining data for this slot; can't check
         if remaining < need:
-            return (
-                f"not enough filament: '{spool.get('name')}' at {entry['toolhead']} "
+            spool_name = spool.get("name") or f"spool {spool_id}"
+            toolhead = entry["toolhead"]
+            msg = (
+                f"not enough filament: '{spool_name}' at {toolhead} "
                 f"has {remaining:.0f} g but the slice needs ~{need:.0f} g"
             )
+            extra = {
+                "need": f"{need:.0f}",
+                "have": f"{remaining:.0f}",
+                "spool": spool_name,
+                "toolhead": toolhead,
+            }
+            return msg, extra
     return None
 
 
@@ -507,22 +516,22 @@ def upload_monitor(db_path: str, job_id: str) -> None:
             return
 
         # Filament sufficiency (read-only check).
-        problem = _filament_check(conn, job_id, row)
-        if problem:
-            db.append_log(conn, job_id, "error", problem)
-            fail_job(conn, job_id, problem[0].upper() + problem[1:], "filament_low", stage="uploading")
+        filament_problem = _filament_check(conn, job_id, row)
+        if filament_problem:
+            problem, extra = filament_problem
+            fail_job(conn, job_id, problem[0].upper() + problem[1:], "filament_low")
             ntfy.notify(
                 config.NTFY_SERVER, config.NTFY_TOPIC, "filament_low",
                 {"id": job_id, "title": row["title"], "error": problem},
                 bridge_url=config.BRIDGE_URL,
+                **extra,
             )
             return
 
         # Material match (read-only check).
         problem = _material_check(conn, job_id, row)
         if problem:
-            db.append_log(conn, job_id, "error", problem)
-            fail_job(conn, job_id, problem[0].upper() + problem[1:], "material_mismatch", stage="uploading")
+            fail_job(conn, job_id, problem[0].upper() + problem[1:], "material_mismatch")
             ntfy.notify(
                 config.NTFY_SERVER, config.NTFY_TOPIC, "material_mismatch",
                 {"id": job_id, "title": row["title"], "error": problem},
@@ -566,7 +575,7 @@ def _camera_snapshot(timeout: float = 10.0) -> bytes | None:
     if not cam:
         return None
     try:
-        resp = httpx.get(cam["snapshot_url"], timeout=timeout)
+        resp = httpx.get(cam["snapshot_url"], timeout=timeout, trust_env=False)
         resp.raise_for_status()
         data = resp.content
         return data if data[:2] == b"\xff\xd8" else None  # must be a JPEG
@@ -666,6 +675,7 @@ def _poll_print(conn, db_path: str, job_id: str) -> None:
         time.sleep(POLL_S)
         row = db.get_job(conn, job_id)
         if row is None or row["status"] != "printing":
+            _timelapse_last.pop(job_id, None)
             return  # cancelled externally
         try:
             status = moonraker.query(config.PRINTER_URL)

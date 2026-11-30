@@ -123,10 +123,15 @@ def camera_urls(base_url: str, timeout: float = 8.0) -> dict | None:
     snap_path = str(cam.get("snapshot_url") or "")
     # stream_url may be a webrtc endpoint; the same PAXX camera service also
     # serves plain MJPEG at <prefix>/stream.mjpg, which an <img> tag can show.
-    prefix = stream_path.rsplit("/", 1)[0] if "/" in stream_path else "/webcam"
+    if stream_path.startswith(("http://", "https://")):
+        stream_base = stream_path.rsplit("/", 1)[0]
+        mjpeg_url = stream_base + "/stream.mjpg"
+    else:
+        prefix = stream_path.rsplit("/", 1)[0] if "/" in stream_path else "/webcam"
+        mjpeg_url = origin + prefix + "/stream.mjpg"
     return {
         "name": cam.get("name") or "printer",
-        "stream_url": origin + prefix + "/stream.mjpg",
+        "stream_url": mjpeg_url,
         "snapshot_url": origin + snap_path if snap_path.startswith("/") else snap_path,
         "webrtc_url": origin + stream_path if stream_path.startswith("/") else stream_path,
     }

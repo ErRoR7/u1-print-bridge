@@ -423,7 +423,6 @@ def _download_makerworld_legacy(url: str, job_dir: Path, session_cookie: str = "
         links = [l for l in links if not re.search(r"login|signin|captcha", l, re.I)]
         if not links:
             raise NeedsManualUpload()
-        from urllib.parse import urljoin
 
         link = urljoin(url, links[0])
         dest = job_dir / ("model.3mf" if ".3mf" in link.lower() else "model.stl")
