@@ -80,7 +80,78 @@ def test_sanitize_3mf_strips_application_metadata(worker, tmp_path):
         model = zf.read("3D/3dmodel.model").decode()
     assert "Application" not in model
     assert "BambuStudio" not in model
-    assert "<model>" in model
+    assert "<model" in model
+
+
+def test_sanitize_3mf_strips_reordered_metadata(worker, tmp_path):
+    # Regression (v1.0.26): the old regex strip only matched the exact shape
+    # '<metadata name="...">'. A writer that puts another attribute first,
+    # uses single quotes, or adds an attribute evaded it and kept the
+    # Application stamp (the CLI segfault trigger) through sanitization.
+    src = tmp_path / "src.3mf"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr(
+            "3D/3dmodel.model",
+            '<?xml version="1.0"?> <model>'
+            '<metadata type="s" name="Application">BambuStudio-02.08</metadata>'
+            "<metadata name='Title'>SecretTitle</metadata>"
+            '<metadata foo="1" name="Application" />'
+            "<resources><object id=\"1\"/></resources>"
+            "</model>",
+        )
+    dest = tmp_path / "clean.3mf"
+    worker.sanitize_3mf(src, dest)
+    with zipfile.ZipFile(dest) as zf:
+        model = zf.read("3D/3dmodel.model").decode()
+    assert "metadata" not in model
+    assert "BambuStudio" not in model
+    assert "SecretTitle" not in model
+    assert "<resources>" in model  # geometry/resources survive
+
+
+def test_sanitize_3mf_rejects_traversal_member(worker, tmp_path):
+    # "3D/../../evil" passes the keep-prefix check; it must still be refused.
+    src = tmp_path / "src.3mf"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("3D/3dmodel.model", "<model/>")
+        zf.writestr("3D/../../evil.model", "<model/>")
+    with pytest.raises(ValueError, match="safe relative path"):
+        worker.sanitize_3mf(src, tmp_path / "clean.3mf")
+
+
+def test_sanitize_3mf_rejects_duplicate_members(worker, tmp_path):
+    src = tmp_path / "src.3mf"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("3D/3dmodel.model", "<model/>")
+        with pytest.warns(UserWarning):
+            zf.writestr("3D/3dmodel.model", "<model/>")
+    with pytest.raises(ValueError, match="duplicate"):
+        worker.sanitize_3mf(src, tmp_path / "clean.3mf")
+
+
+def test_sanitize_3mf_rejects_aggregate_over_cap(worker, tmp_path, monkeypatch):
+    # Per-member caps alone let many mid-size members add up to gigabytes;
+    # the rebuild caps the kept total as well.
+    monkeypatch.setattr(worker, "MAX_3MF_TOTAL_BYTES", 100)
+    src = tmp_path / "src.3mf"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("3D/3dmodel.model", "<model>" + "x" * 60 + "</model>")
+        zf.writestr("3D/Objects/other.model", "<model>" + "y" * 60 + "</model>")
+    with pytest.raises(ValueError, match="decompress to over"):
+        worker.sanitize_3mf(src, tmp_path / "clean.3mf")
+
+
+def test_sanitize_3mf_rejects_too_many_members(worker, tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "MAX_3MF_MEMBERS", 2)
+    src = tmp_path / "src.3mf"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("3D/3dmodel.model", "<model/>")
+        zf.writestr("_rels/.rels", "<rels/>")
+    with pytest.raises(ValueError, match="members"):
+        worker.sanitize_3mf(src, tmp_path / "clean.3mf")
 
 
 def test_build_filament_profiles_overrides_color(worker, tmp_path, monkeypatch):

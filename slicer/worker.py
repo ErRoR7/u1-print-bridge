@@ -396,39 +396,88 @@ def parse_estimates(stdout: str, gcode_path: Path | None) -> dict:
 # What we keep: geometry + paint data (3D/), package rels, per-object extruder
 # mapping (Metadata/model_settings.config), plate defs. The paint survives in
 # the triangle attributes; the CLI maps it to our loaded filaments.
+#
+# Hardening (v1.0.26): the metadata strip parses the model XML and removes
+# <metadata> elements by name -- the old regex pair only matched one exact
+# attribute shape, so a writer that reordered attributes or added one before
+# "name" kept its Application stamp through "sanitization". The rebuild also
+# guards the archive as a whole: the per-member cap in _read_zip_member
+# stops one huge member, but nothing stopped thousands of just-under-the-cap
+# members, traversal member names that pass the keep-prefix check
+# ("3D/../../x"), or duplicate members. All three are rejected here.
 
 _KEEP_PREFIXES = ("3D/", "_rels/")
 _KEEP_EXACT = {"[Content_Types].xml"}
-_METADATA_RE = re.compile(rb"<metadata\s+name=\"[^\"]*\"\s*/>")
-_METADATA_PAIR_RE = re.compile(rb"<metadata\s+name=\"[^\"]*\">.*?</metadata>", re.S)
+# Aggregate caps for the sanitized rebuild (kept members, decompressed).
+MAX_3MF_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_3MF_MEMBERS = 4096
+
+
+def _check_member_name(name: str) -> None:
+    """Reject an archive member name that is not a safe relative path."""
+    if (not name or "\\" in name or name.startswith("/")
+            or re.match(r"^[A-Za-z]:", name)
+            or any(part == ".." for part in name.split("/"))):
+        raise ValueError(f"3MF member name {name!r} is not a safe relative path")
+
+
+def _strip_model_metadata(content: bytes) -> bytes:
+    """Remove every <metadata> element from a .model document, however the
+    writer shaped it (attribute order, quoting, extra attributes)."""
+    root = _parse_model_xml(content)
+    for parent in list(root.iter()):
+        for child in list(parent):
+            if _local(child.tag) == "metadata":
+                parent.remove(child)
+    return ET.tostring(root, encoding="UTF-8", xml_declaration=True)
 
 
 def sanitize_3mf(src: Path, dest: Path) -> None:
     """Rebuild a 3MF safe for headless slicing.
 
-    Strips the <metadata> block from 3D/3dmodel.model (Application version
-    stamp = CLI segfault trigger) and drops Metadata/project_settings.config
-    (foreign printer compat checks). Keeps geometry, paint attributes,
-    model_settings.config (extruder mapping), and plate JSONs.
+    Strips <metadata> elements from every kept .model document (Application
+    version stamp = CLI segfault trigger) and drops
+    Metadata/project_settings.config (foreign printer compat checks). Keeps
+    geometry, paint attributes, model_settings.config (extruder mapping),
+    and plate JSONs. Raises ValueError on unsafe member names, duplicate
+    members, or an archive over the aggregate size/member caps -- the
+    caller fails the job rather than slicing the original (fail closed).
     """
     with zipfile.ZipFile(src) as zin:
-        names = zin.namelist()
+        kept: list[zipfile.ZipInfo] = []
+        seen: set[str] = set()
+        total = 0
+        for info in zin.infolist():
+            n = info.filename
+            if n == "Metadata/project_settings.config":
+                continue
+            keep = (
+                n in _KEEP_EXACT
+                or n.startswith(_KEEP_PREFIXES)
+                or n == "Metadata/model_settings.config"
+                or re.fullmatch(r"Metadata/plate_\d+\.json", n)
+            )
+            if not keep:
+                continue
+            _check_member_name(n)
+            if n in seen:
+                raise ValueError(f"3MF contains duplicate member {n!r}")
+            seen.add(n)
+            if len(seen) > MAX_3MF_MEMBERS:
+                raise ValueError(
+                    f"3MF has over {MAX_3MF_MEMBERS} members -- refusing to unpack it.")
+            total += info.file_size
+            if total > MAX_3MF_TOTAL_BYTES:
+                raise ValueError(
+                    f"3MF kept members decompress to over "
+                    f"{MAX_3MF_TOTAL_BYTES // (1024 * 1024)} MB -- refusing to unpack it.")
+            kept.append(info)
         with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zout:
-            for n in names:
-                if n == "Metadata/project_settings.config":
-                    continue
-                keep = (
-                    n in _KEEP_EXACT
-                    or n.startswith(_KEEP_PREFIXES)
-                    or n == "Metadata/model_settings.config"
-                    or re.fullmatch(r"Metadata/plate_\d+\.json", n)
-                )
-                if not keep:
-                    continue
+            for info in kept:
+                n = info.filename
                 content = _read_zip_member(zin, n)
-                if n == "3D/3dmodel.model":
-                    content = _METADATA_RE.sub(b"", content)
-                    content = _METADATA_PAIR_RE.sub(b"", content)
+                if n.startswith("3D/") and n.endswith(".model"):
+                    content = _strip_model_metadata(content)
                 zout.writestr(n, content)
 
 
@@ -1606,8 +1655,12 @@ def process_job(conn: sqlite3.Connection, job_id: str) -> None:
             _append_log(conn, job_id, "info",
                         "Sanitized 3MF (stripped foreign metadata/project config).")
         except Exception as exc:
-            _append_log(conn, job_id, "warning",
-                        f"3MF sanitization failed ({exc}); trying original.")
+            # Fail closed: sanitizing is the security boundary for untrusted
+            # downloads. Falling back to the original file would feed a
+            # sanitizer-evading 3MF straight to the slicer, so a sanitize
+            # error fails the job instead.
+            _fail(conn, job_id, f"3MF sanitization failed: {exc}", "slice_failed")
+            return
 
     # Scale then duplicate (copies are laid out from the scaled footprint).
     try:
