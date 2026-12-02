@@ -56,21 +56,37 @@ _ASCII_VERTEX_RE = re.compile(rb"^\s*vertex\s+(\S+)\s+(\S+)\s+(\S+)", re.M)
 
 # Largest single ZIP member the inspector will unpack (200 MB). 3MF model
 # XML is a few MB at most; the cap stops a zip bomb (many GB of vertices
-# behind a small compressed file) from exhausting memory. ZipInfo.file_size
-# is the *decompressed* size, checked before any read.
+# behind a small compressed file) from exhausting memory. Both the declared
+# ZipInfo.file_size AND the actual decompressed byte stream are checked so a
+# spoofed central-directory header cannot bypass the limit.
 MAX_ZIP_MEMBER_BYTES = 200 * 1024 * 1024
+MAX_3MF_TOTAL_BYTES = 200 * 1024 * 1024
+MAX_3MF_MEMBERS = 4096
 
 
 def _read_zip_member(zf: zipfile.ZipFile, name: str,
                      max_bytes: int = MAX_ZIP_MEMBER_BYTES) -> bytes:
-    """Read one ZIP member, refusing entries whose declared uncompressed
-    size exceeds max_bytes. Raises InspectorError (user-facing)."""
+    """Read one ZIP member, enforcing max_bytes on both declared and actual
+    decompressed bytes. Raises InspectorError (user-facing)."""
     info = zf.getinfo(name)
     if info.file_size > max_bytes:
         raise InspectorError(
             f"3MF member {name!r} is {info.file_size / (1024 * 1024):.0f} MB "
             f"(limit {max_bytes // (1024 * 1024)} MB) -- refusing to unpack it.")
-    return zf.read(name)
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise InspectorError(
+                    f"3MF member {name!r} exceeds the "
+                    f"{max_bytes // (1024 * 1024)} MB decompressed limit -- refusing to unpack it.")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _local(tag) -> str:
@@ -239,15 +255,28 @@ def _bbox_from_points(pts: list[tuple[float, float, float]]) -> dict | None:
 def _bbox_3mf(zf: zipfile.ZipFile) -> dict | None:
     """Union bounding-box size of all 3D/*.model vertices (object space).
 
-    A model file that fails to parse is skipped (dimensions are advisory;
-    the slicer is the authority) rather than failing the inspection.
+    Tracks running min/max coordinates in O(1) memory and caps aggregate
+    decompressed bytes across all model files. A model file that fails to
+    parse is skipped (dimensions are advisory; the slicer is the authority)
+    rather than failing the inspection.
     """
-    pts: list[tuple[float, float, float]] = []
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    found = False
+    total_bytes = 0
+    seen_models = 0
     for name in zf.namelist():
         if not (name.startswith("3D/") and name.endswith(".model")):
             continue
+        seen_models += 1
+        if seen_models > MAX_3MF_MEMBERS:
+            break
+        remaining = MAX_3MF_TOTAL_BYTES - total_bytes
+        if remaining <= 0:
+            break
         try:
-            data = _read_zip_member(zf, name)
+            data = _read_zip_member(zf, name, max_bytes=remaining)
+            total_bytes += len(data)
             root = _parse_model_xml(data)
         except (KeyError, ValueError, InspectorError):
             continue
@@ -255,36 +284,112 @@ def _bbox_3mf(zf: zipfile.ZipFile) -> dict | None:
             if _local(el.tag) != "vertex":
                 continue
             try:
-                pts.append((float(el.get("x")), float(el.get("y")), float(el.get("z"))))
+                x = float(el.get("x"))
+                y = float(el.get("y"))
+                z = float(el.get("z"))
             except (TypeError, ValueError):
                 continue
-    return _bbox_from_points(pts)
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+            if z < min_z:
+                min_z = z
+            if z > max_z:
+                max_z = z
+            found = True
+    if not found:
+        return None
+    return {
+        "x": round(max_x - min_x, 1),
+        "y": round(max_y - min_y, 1),
+        "z": round(max_z - min_z, 1),
+    }
 
 
 def _bbox_stl(path: Path) -> dict | None:
-    """Bounding-box size of a binary or ASCII STL."""
+    """Bounding-box size of a binary or ASCII STL in bounded memory."""
     import struct
 
-    data = path.read_bytes()
-    pts: list[tuple[float, float, float]] = []
-    if len(data) > 84:
-        count = struct.unpack_from("<I", data, 80)[0]
-        if 84 + count * 50 == len(data):
-            # binary STL: 50-byte records, verts are floats 3..11
-            for i in range(count):
-                off = 84 + i * 50 + 12
-                vals = struct.unpack_from("<9f", data, off)
-                pts.extend([(vals[0], vals[1], vals[2]),
-                            (vals[3], vals[4], vals[5]),
-                            (vals[6], vals[7], vals[8])])
-            return _bbox_from_points(pts)
-    # ASCII fallback
-    for m in _ASCII_VERTEX_RE.finditer(data):
-        try:
-            pts.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
-        except ValueError:
-            continue
-    return _bbox_from_points(pts)
+    size = path.stat().st_size
+    if size == 0:
+        return None
+    if size > 84:
+        with path.open("rb") as fh:
+            hdr = fh.read(84)
+        count = struct.unpack_from("<I", hdr, 80)[0]
+        if 84 + count * 50 == size:
+            if count == 0:
+                return None
+            # Stream binary STL in chunks of triangles (50 bytes each) so a
+            # 200 MB STL never materializes millions of Python tuples.
+            tri_dtype = np.dtype([
+                ("normal", "<3f4"),
+                ("v", "<3f4", (3,)),
+                ("attr", "<u2"),
+            ])
+            min_xyz = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+            max_xyz = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+            chunk_tris = 65536
+            with path.open("rb") as fh:
+                fh.seek(84)
+                rem = count
+                while rem > 0:
+                    take = min(rem, chunk_tris)
+                    raw = fh.read(take * 50)
+                    if len(raw) < take * 50:
+                        break
+                    arr = np.frombuffer(raw, dtype=tri_dtype)["v"].reshape(-1, 3)
+                    min_xyz = np.minimum(min_xyz, arr.min(axis=0))
+                    max_xyz = np.maximum(max_xyz, arr.max(axis=0))
+                    rem -= take
+            if not np.all(np.isfinite(min_xyz)):
+                return None
+            diff = max_xyz - min_xyz
+            return {
+                "x": round(float(diff[0]), 1),
+                "y": round(float(diff[1]), 1),
+                "z": round(float(diff[2]), 1),
+            }
+    # ASCII fallback: stream line by line in O(1) memory.
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    found = False
+    with path.open("rb") as fh:
+        for line in fh:
+            m = _ASCII_VERTEX_RE.match(line)
+            if not m:
+                continue
+            try:
+                x = float(m.group(1))
+                y = float(m.group(2))
+                z = float(m.group(3))
+            except ValueError:
+                continue
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+            if z < min_z:
+                min_z = z
+            if z > max_z:
+                max_z = z
+            found = True
+    if not found:
+        return None
+    return {
+        "x": round(max_x - min_x, 1),
+        "y": round(max_y - min_y, 1),
+        "z": round(max_z - min_z, 1),
+    }
 
 
 def _check_extruders(extruders: list[int]) -> None:

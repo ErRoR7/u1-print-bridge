@@ -20,6 +20,16 @@
     show(node);
   }
 
+  /* Only allow http: or https: URLs into href/src attributes (blocks javascript:/data:). */
+  function safeHttpUrl(url) {
+    if (typeof url !== "string" || !url.trim()) return null;
+    try {
+      var u = new URL(url, window.location.origin);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    } catch (e) { /* invalid URL */ }
+    return null;
+  }
+
   /* Only allow plain #rrggbb / #rgb colors into style attributes.
      Accepts API-style bare "RRGGBB" as well as "#RRGGBB". */
   function safeHex(hex, fallback) {
@@ -184,8 +194,9 @@
   async function loadConfig() {
     try {
       var r = await apiJson("/api/config");
-      if (r.ok && r.data && r.data.spoolman_url) {
-        $("#manage-spools").href = r.data.spoolman_url;
+      var spoolmanHref = r.ok && r.data ? safeHttpUrl(r.data.spoolman_url) : null;
+      if (spoolmanHref) {
+        $("#manage-spools").href = spoolmanHref;
       }
       // quality picker options come from the backend
       var sel = $("#quality-select");
@@ -329,27 +340,31 @@
       return; // try again on the next jobs poll
     }
     if (!r.ok || !r.data || !r.data.available) { hide(card); return; }
-    show(card);
     var cam = r.data;
-    $("#cam-open").href = cam.stream_url;
+    var safeStream = safeHttpUrl(cam.stream_url);
+    var safeSnap = safeHttpUrl(cam.snapshot_url);
+    if (!safeStream && !safeSnap) { hide(card); return; }
+    show(card);
+    $("#cam-open").href = safeStream || safeSnap;
     var note = $("#cam-note");
     stopCamera();
     show(img);
     img.onerror = function () {
       img.onerror = null;
+      if (!safeSnap) return;
       // MJPEG didn't load (mixed content, camera busy...): poll snapshots.
       note.textContent = "Live stream didn't load — refreshing a snapshot every few seconds instead.";
       show(note);
       var tick = function () {
-        img.src = cam.snapshot_url +
-          (cam.snapshot_url.indexOf("?") >= 0 ? "&" : "?") + "t=" + Date.now();
+        img.src = safeSnap +
+          (safeSnap.indexOf("?") >= 0 ? "&" : "?") + "t=" + Date.now();
       };
       tick();
       camTimer = setInterval(tick, 3000);
     };
     img.onload = function () { hide(note); };
     img.alt = "Live view of the printer (" + (cam.name || "camera") + ")";
-    img.src = cam.stream_url;
+    img.src = safeStream || safeSnap;
   }
 
   function etaText(job) {

@@ -17,6 +17,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . ./backend
 
+# Run as non-root (UID 99 / GID 100 matches Unraid's nobody:users appdata ownership).
+RUN (useradd --no-log-init -u 99 -g 100 -m -s /bin/sh appuser \
+     || useradd --no-log-init -r -g users -m -s /bin/sh appuser) \
+    && mkdir -p /data \
+    && chown -R appuser:users /app /data
+
+USER appuser:users
+
 EXPOSE 8080
 
 # The frontend/ directory is mounted or copied alongside backend/ at deploy

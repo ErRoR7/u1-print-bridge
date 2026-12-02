@@ -30,7 +30,8 @@ class MoonrakerError(Exception):
 
 
 def _headers() -> dict:
-    return {"X-Api-Key": _API_KEY} if _API_KEY else {}
+    key = os.environ.get("MOONRAKER_API_KEY", "") or _API_KEY
+    return {"X-Api-Key": key} if key else {}
 
 
 def _url(base_url: str, path: str) -> str:
@@ -119,21 +120,31 @@ def camera_urls(base_url: str, timeout: float = 8.0) -> dict | None:
     cam = next((w for w in cams if w.get("enabled", True)), None)
     if cam is None:
         return None
+    def _http_or_empty(candidate: str) -> str:
+        p = urlsplit(candidate)
+        return candidate if p.scheme in ("http", "https") and p.hostname else ""
+
     stream_path = str(cam.get("stream_url") or "")
     snap_path = str(cam.get("snapshot_url") or "")
     # stream_url may be a webrtc endpoint; the same PAXX camera service also
     # serves plain MJPEG at <prefix>/stream.mjpg, which an <img> tag can show.
     if stream_path.startswith(("http://", "https://")):
         stream_base = stream_path.rsplit("/", 1)[0]
-        mjpeg_url = stream_base + "/stream.mjpg"
+        mjpeg_url = _http_or_empty(stream_base + "/stream.mjpg")
+    elif stream_path.startswith("/"):
+        prefix = stream_path.rsplit("/", 1)[0] or "/webcam"
+        mjpeg_url = _http_or_empty(origin + prefix + "/stream.mjpg")
     else:
-        prefix = stream_path.rsplit("/", 1)[0] if "/" in stream_path else "/webcam"
-        mjpeg_url = origin + prefix + "/stream.mjpg"
+        mjpeg_url = _http_or_empty(origin + "/webcam/stream.mjpg")
+    snapshot_url = _http_or_empty(
+        origin + snap_path if snap_path.startswith("/") else snap_path)
+    webrtc_url = _http_or_empty(
+        origin + stream_path if stream_path.startswith("/") else stream_path)
     return {
         "name": cam.get("name") or "printer",
         "stream_url": mjpeg_url,
-        "snapshot_url": origin + snap_path if snap_path.startswith("/") else snap_path,
-        "webrtc_url": origin + stream_path if stream_path.startswith("/") else stream_path,
+        "snapshot_url": snapshot_url,
+        "webrtc_url": webrtc_url,
     }
 
 

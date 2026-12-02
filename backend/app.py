@@ -215,7 +215,17 @@ async def _require_auth(request: Request, call_next):
             presented = request.cookies["bridge_auth"]
         if not presented or not hmac.compare_digest(presented, token):
             return JSONResponse(status_code=401, content={"detail": "authentication required"})
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' http: https: data:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    )
+    return response
 
 
 @contextmanager
@@ -275,7 +285,37 @@ def _job_dict(row) -> dict:
     }
 
 
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _safe_job_dir(job_id: str) -> Path:
+    """Resolve DATA_DIR/jobs/<job_id>, rejecting traversal or bad IDs."""
+    if not _SAFE_JOB_ID_RE.match(job_id):
+        raise HTTPException(400, "invalid job id")
+    base = (Path(config.DATA_DIR) / "jobs").resolve()
+    target = (base / job_id).resolve()
+    if not target.is_relative_to(base) or target == base:
+        raise HTTPException(400, "invalid job id")
+    return target
+
+
+def _safe_data_path(path: str | None) -> Path | None:
+    """Return resolved Path only if it is an existing file inside DATA_DIR."""
+    if not path:
+        return None
+    try:
+        base = Path(config.DATA_DIR).resolve()
+        target = Path(path).resolve()
+    except OSError:
+        return None
+    if not target.is_relative_to(base) or not target.is_file():
+        return None
+    return target
+
+
 def _get_job_or_404(c, job_id: str):
+    if not _SAFE_JOB_ID_RE.match(job_id):
+        raise HTTPException(404, "job not found")
     row = db.get_job(c, job_id)
     if row is None:
         raise HTTPException(404, "job not found")
@@ -377,7 +417,9 @@ def printables_files(body: dict):
     page has several. Returns {title, files: [{id, name, kind}]}.
     """
     url = (body.get("url") or "").strip()
-    if not _valid_url(url) or not fetchers.PRINTABLES_MODEL_RE.search(url):
+    if (not _valid_url(url)
+            or not fetchers._host_is(url, "printables.com")
+            or not fetchers.PRINTABLES_MODEL_RE.search(url)):
         raise HTTPException(422, "url must be a Printables model URL")
     try:
         title, files = fetchers.list_printables_files(url)
@@ -459,10 +501,10 @@ def get_job(job_id: str):
 def get_thumbnail(job_id: str):
     with conn() as c:
         row = _get_job_or_404(c, job_id)
-        path = row["thumbnail_path"]
-    if not path or not Path(path).is_file():
+        path = _safe_data_path(row["thumbnail_path"])
+    if path is None:
         raise HTTPException(404, "no thumbnail")
-    return FileResponse(path, media_type="image/png")
+    return FileResponse(str(path), media_type="image/png")
 
 
 
@@ -485,20 +527,21 @@ def color_preview(job_id: str, colors: str = ""):
 
     with conn() as c:
         row = _get_job_or_404(c, job_id)
-        gcode = row["gcode_path"]
-    job_dir = Path(config.DATA_DIR) / "jobs" / job_id
+        gcode = _safe_data_path(row["gcode_path"])
+    job_dir = _safe_job_dir(job_id)
     npz_path = job_dir / "preview_points.npz"
-    if gcode and Path(gcode).is_file():
-        if not preview.ensure_preview_points(Path(gcode), npz_path):
+    if gcode is not None:
+        if not preview.ensure_preview_points(gcode, npz_path):
             raise HTTPException(404, "no extrusion moves found in G-code")
     if not npz_path.is_file():
         raise HTTPException(404, "no color-preview data for this job")
     try:
-        d = np.load(str(npz_path))
-        xyz = d["xyz"]
-        tools = d["tool"]
-    except Exception as exc:
-        raise HTTPException(500, f"could not read preview data: {exc}")
+        with np.load(str(npz_path), allow_pickle=False) as d:
+            xyz = d["xyz"]
+            tools = d["tool"]
+    except Exception:
+        log.exception("could not read preview data for job %s", job_id)
+        raise HTTPException(500, "could not read preview data")
     if len(xyz) == 0:
         raise HTTPException(404, "no preview points")
 
@@ -524,10 +567,10 @@ def get_final_snapshot(job_id: str):
     """The camera photo taken when the print finished."""
     with conn() as c:
         row = _get_job_or_404(c, job_id)
-        path = row["final_snapshot_path"]
-    if not path or not Path(path).is_file():
+        path = _safe_data_path(row["final_snapshot_path"])
+    if path is None:
         raise HTTPException(404, "no snapshot")
-    return FileResponse(path, media_type="image/jpeg")
+    return FileResponse(str(path), media_type="image/jpeg")
 
 
 @app.get("/api/jobs/{job_id}/first-layer-snapshot")
@@ -535,10 +578,10 @@ def get_first_layer_snapshot(job_id: str):
     """The camera photo taken when the print paused for the first-layer check."""
     with conn() as c:
         row = _get_job_or_404(c, job_id)
-        path = row["first_layer_snapshot_path"]
-    if not path or not Path(path).is_file():
+        path = _safe_data_path(row["first_layer_snapshot_path"])
+    if path is None:
         raise HTTPException(404, "no first-layer snapshot")
-    return FileResponse(path, media_type="image/jpeg")
+    return FileResponse(str(path), media_type="image/jpeg")
 
 
 @app.get("/api/jobs/{job_id}/timelapse")
@@ -546,10 +589,10 @@ def get_timelapse(job_id: str):
     """The stitched timelapse MP4 (when the job had timelapse enabled)."""
     with conn() as c:
         row = _get_job_or_404(c, job_id)
-        path = row["timelapse_path"]
-    if not path or not Path(path).is_file():
+        path = _safe_data_path(row["timelapse_path"])
+    if path is None:
         raise HTTPException(404, "no timelapse")
-    return FileResponse(path, media_type="video/mp4",
+    return FileResponse(str(path), media_type="video/mp4",
                         filename=f"timelapse-{job_id[:8]}.mp4")
 
 
@@ -563,7 +606,7 @@ async def attach_file(job_id: str, file: UploadFile = File(...)):
         row = _get_job_or_404(c, job_id)
         if not (row["status"] == "failed" and row["error_code"] == "needs_file"):
             raise HTTPException(409, "file attach is only for jobs waiting on a manual upload")
-        jdir = Path(config.DATA_DIR) / "jobs" / job_id
+        jdir = _safe_job_dir(job_id)
         jdir.mkdir(parents=True, exist_ok=True)
         dest = jdir / f"manual{ext}"
         _save_upload_capped(file.file, dest)
@@ -743,12 +786,12 @@ def reprint_job(job_id: str):
         src = _get_job_or_404(c, job_id)
         new_id = uuid.uuid4().hex
         db_path = str(Path(config.DATA_DIR) / "jobs.db")
-        if (src["source_type"] == "upload" and src["input_path"]
-                and Path(src["input_path"]).is_file()):
-            jdir = Path(config.DATA_DIR) / "jobs" / new_id
+        src_file = _safe_data_path(src["input_path"]) if src["source_type"] == "upload" else None
+        if src_file is not None:
+            jdir = _safe_job_dir(new_id)
             jdir.mkdir(parents=True, exist_ok=True)
-            dest = jdir / Path(src["input_path"]).name
-            shutil.copy2(src["input_path"], dest)
+            dest = jdir / src_file.name
+            shutil.copy2(src_file, dest)
             db.create_job(c, new_id, title=src["title"], source_url=None,
                           source_type="upload", status="inspecting")
             db.update_job(c, new_id, input_path=str(dest))
@@ -845,7 +888,7 @@ def delete_job(job_id: str):
                 pass
         c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
         c.commit()
-    shutil.rmtree(Path(config.DATA_DIR) / "jobs" / job_id, ignore_errors=True)
+    shutil.rmtree(_safe_job_dir(job_id), ignore_errors=True)
     return None
 
 
@@ -960,8 +1003,13 @@ if FRONTEND_DIR.is_dir():
             # token as an HttpOnly cookie so the UI's same-origin fetches
             # (credentials: "same-origin") authenticate with no login step.
             if config.BRIDGE_API_TOKEN:
+                is_https = (
+                    request.url.scheme == "https"
+                    or request.headers.get("x-forwarded-proto", "").lower() == "https"
+                )
                 resp.set_cookie("bridge_auth", config.BRIDGE_API_TOKEN,
-                                httponly=True, samesite="lax", path="/")
+                                httponly=True, samesite="strict",
+                                secure=is_https, path="/")
         return resp
 
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

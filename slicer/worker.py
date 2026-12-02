@@ -201,7 +201,16 @@ def _append_log(conn: sqlite3.Connection, job_id: str, level: str, msg: str) -> 
     conn.commit()
 
 
+_JOB_COLUMNS = frozenset({
+    "status", "claimed_by", "updated_at", "input_path", "gcode_path",
+    "estimates_json", "error", "error_code", "log_json",
+})
+
+
 def _set(conn: sqlite3.Connection, job_id: str, **fields) -> None:
+    bad = set(fields) - _JOB_COLUMNS
+    if bad:
+        raise ValueError(f"unknown job column(s): {sorted(bad)}")
     fields["updated_at"] = _now()
     cols = ", ".join(f"{k}=?" for k in fields)
     conn.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*fields.values(), job_id))
@@ -472,10 +481,18 @@ def sanitize_3mf(src: Path, dest: Path) -> None:
                     f"3MF kept members decompress to over "
                     f"{MAX_3MF_TOTAL_BYTES // (1024 * 1024)} MB -- refusing to unpack it.")
             kept.append(info)
+        actual_total = 0
         with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zout:
             for info in kept:
                 n = info.filename
-                content = _read_zip_member(zin, n)
+                remaining = MAX_3MF_TOTAL_BYTES - actual_total
+                content = _read_zip_member(
+                    zin, n, max_bytes=min(MAX_ZIP_MEMBER_BYTES, max(0, remaining)))
+                actual_total += len(content)
+                if actual_total > MAX_3MF_TOTAL_BYTES:
+                    raise ValueError(
+                        f"3MF kept members decompress to over "
+                        f"{MAX_3MF_TOTAL_BYTES // (1024 * 1024)} MB -- refusing to unpack it.")
                 if n.startswith("3D/") and n.endswith(".model"):
                     content = _strip_model_metadata(content)
                 zout.writestr(n, content)
@@ -510,6 +527,9 @@ _THUMB_SIZES = (300, 96)
 _THUMB_BEGIN_RE = re.compile(r"^; thumbnail begin", re.M)
 
 
+_MAX_THUMB_BYTES = 25 * 1024 * 1024
+
+
 def extract_3mf_thumbnail(src: Path) -> bytes | None:
     """Return the largest embedded PNG/JPG in a 3MF, or None if absent."""
     try:
@@ -519,9 +539,7 @@ def extract_3mf_thumbnail(src: Path) -> bytes | None:
             if not imgs:
                 return None
             best = max(imgs, key=lambda n: z.getinfo(n).file_size)
-            if z.getinfo(best).file_size > MAX_ZIP_MEMBER_BYTES:
-                return None
-            return z.read(best)
+            return _read_zip_member(z, best, max_bytes=_MAX_THUMB_BYTES)
     except Exception:
         return None
 
@@ -539,6 +557,8 @@ def _render_thumbnail(img_bytes: bytes, size: int) -> tuple[int, int, bytes] | N
         return None
     import io
     from collections import Counter
+    # Guard against image decompression bombs in untrusted 3MF thumbnails.
+    Image.MAX_IMAGE_PIXELS = 40_000_000
     try:
         im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
         w, h = im.size
@@ -783,14 +803,27 @@ ET.register_namespace("", "http://schemas.microsoft.com/3dmanufacturing/core/201
 
 def _read_zip_member(zin: zipfile.ZipFile, name: str,
                      max_bytes: int = MAX_ZIP_MEMBER_BYTES) -> bytes:
-    """Read one ZIP member, refusing entries whose declared uncompressed
-    size exceeds max_bytes."""
+    """Read one ZIP member, enforcing max_bytes on both declared and actual
+    decompressed bytes so a spoofed ZIP header cannot bypass the cap."""
     info = zin.getinfo(name)
     if info.file_size > max_bytes:
         raise ValueError(
             f"3MF member {name!r} is {info.file_size / (1024 * 1024):.0f} MB "
             f"(limit {max_bytes // (1024 * 1024)} MB) -- refusing to unpack it.")
-    return zin.read(name)
+    chunks: list[bytes] = []
+    total = 0
+    with zin.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"3MF member {name!r} exceeds the "
+                    f"{max_bytes // (1024 * 1024)} MB decompressed limit -- refusing to unpack it.")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _local(tag) -> str:

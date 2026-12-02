@@ -306,4 +306,14 @@ PYEOF
 
 COPY worker.py /slicer/worker.py
 
+# Run as non-root (UID 99 / GID 100 matches Unraid's nobody:users appdata ownership).
+# HOME=/tmp lets xvfb/fontconfig/OrcaSlicer write temp/cache files without root.
+ENV HOME=/tmp
+RUN (useradd --no-log-init -u 99 -g 100 -m -s /bin/sh appuser \
+     || useradd --no-log-init -r -g users -m -s /bin/sh appuser) \
+    && mkdir -p /data \
+    && chown -R appuser:users /opt/orca/datadir /opt/orca/profiles /slicer /data
+
+USER appuser:users
+
 CMD ["python", "/slicer/worker.py"]

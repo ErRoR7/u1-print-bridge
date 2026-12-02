@@ -26,7 +26,7 @@ import socket
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -54,20 +54,17 @@ def _host_is(url: str, *domains: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in domains)
 
 
-def _check_url_public(url: str) -> None:
+def _check_url_public(url: str) -> str:
     """SSRF guard for user-controlled download URLs.
 
     Rejects non-http(s) URLs and any URL whose host resolves to a
-    non-globally-routable address (RFC1918, loopback, link-local,
-    multicast, reserved, unspecified). Every resolved address must be
-    public: a hostname with mixed public/private answers is rejected.
+    non-globally-routable or multicast address (RFC1918, loopback,
+    link-local, CGNAT, multicast, reserved, unspecified). Every resolved
+    address must be public: a hostname with mixed public/private answers is
+    rejected.
 
-    NOTE on TOCTOU: the address is checked here and httpx resolves the
-    host again when connecting, so a DNS-rebinding answer could in theory
-    slip a private IP past this check. Fully pinning the connection to the
-    validated address is out of scope for this LAN-only tool; this check
-    still blocks the realistic SSRF vector (a crafted model link pointing
-    the bridge at a LAN service).
+    Returns the first validated IP address string so callers can pin the
+    TCP connection to that exact IP (eliminating DNS-rebinding TOCTOU).
     """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -81,15 +78,43 @@ def _check_url_public(url: str) -> None:
         except socket.gaierror as exc:
             raise FetchError(f"Could not resolve {host} ({exc}).") from exc
         addrs = sorted({info[4][0] for info in infos})
+    if not addrs:
+        raise FetchError(f"Could not resolve {host}.")
+    validated: list[str] = []
     for addr in addrs:
         try:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             raise FetchError(f"Refusing to fetch {host}: unparsable address {addr!r}.")
-        if not ip.is_global:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
             raise FetchError(
                 f"Refusing to fetch {host}: it resolves to a non-public address ({addr})."
             )
+        validated.append(str(ip))
+    return validated[0]
+
+
+def _pin_url_to_ip(url: str, pinned_ip: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Rewrite a hostname URL to connect directly to `pinned_ip`, returning
+    (pinned_url, extra_headers, request_extensions) so Host header and TLS
+    SNI/certificate verification still target the original hostname without
+    a second DNS lookup."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    try:
+        ipaddress.ip_address(host)
+        return url, {}, {}  # already a literal IP
+    except ValueError:
+        pass
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    port_part = f":{parsed.port}" if parsed.port else ""
+    pinned_netloc = f"{ip_host}{port_part}"
+    pinned_url = urlunparse(parsed._replace(netloc=pinned_netloc))
+    host_header = f"{host}{port_part}"
+    extensions = {"sni_hostname": host} if parsed.scheme == "https" else {}
+    return pinned_url, {"Host": host_header}, extensions
 PRINTABLES_MODEL_RE = re.compile(r"printables\.com/model/(\d+)", re.I)
 # NOTE: there is deliberately no bare "makerworld.com" substring regex here.
 # Routing uses _host_is() on the parsed hostname instead (see below): a
@@ -175,18 +200,40 @@ def _gql(query: str, variables: dict, timeout: float = 20.0) -> dict:
     return data["data"]
 
 
+def _open_pinned_stream(url: str, pinned_ip: str, timeout: float):
+    """Context manager yielding an httpx streaming Response pinned to pinned_ip."""
+    from contextlib import contextmanager
+
+    pinned_url, extra_headers, extensions = _pin_url_to_ip(url, pinned_ip)
+    if pinned_url == url:
+        return httpx.stream("GET", url, timeout=timeout, follow_redirects=False)
+
+    @contextmanager
+    def _cm():
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            req = client.build_request(
+                "GET", pinned_url, headers=extra_headers, extensions=extensions)
+            resp = client.send(req, stream=True)
+            try:
+                yield resp
+            finally:
+                resp.close()
+
+    return _cm()
+
+
 def _download_stream(url: str, dest: Path, timeout: float = 120.0,
                      max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
-    """Stream a URL to disk with a size cap and an SSRF guard.
+    """Stream a URL to disk with a size cap and a DNS-pinned SSRF guard.
 
     Redirects are followed manually (up to _MAX_REDIRECTS) so every hop's
-    URL is checked with _check_url_public before it is fetched; httpx's
-    follow_redirects=True would fetch a redirect target unchecked.
+    URL is checked with _check_url_public and pinned to the validated IP
+    before it is fetched (prevents both unchecked redirects and DNS rebinding).
     """
     current = url
     for _ in range(_MAX_REDIRECTS + 1):
-        _check_url_public(current)
-        with httpx.stream("GET", current, timeout=timeout, follow_redirects=False) as resp:
+        pinned_ip = _check_url_public(current)
+        with _open_pinned_stream(current, pinned_ip, timeout=timeout) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location")
                 if not loc:
@@ -195,15 +242,18 @@ def _download_stream(url: str, dest: Path, timeout: float = 120.0,
                 continue
             resp.raise_for_status()
             total = 0
-            with dest.open("wb") as fh:
-                for chunk in resp.iter_bytes(65536):
-                    total += len(chunk)
-                    if total > max_bytes:
-                        dest.unlink(missing_ok=True)
-                        raise FetchError(
-                            f"Download exceeds the {max_bytes // (1024 * 1024)} MB limit."
-                        )
-                    fh.write(chunk)
+            try:
+                with dest.open("wb") as fh:
+                    for chunk in resp.iter_bytes(65536):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise FetchError(
+                                f"Download exceeds the {max_bytes // (1024 * 1024)} MB limit."
+                            )
+                        fh.write(chunk)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
             return
     raise FetchError("Too many redirects.")
 
@@ -321,6 +371,42 @@ def _makerworld_design_meta(design_id: str, timeout: float = 20.0) -> dict | Non
         return None
 
 
+def _get_makerworld_safe(url: str, *, session_cookie: str = "",
+                         params: dict | None = None,
+                         timeout: float = 30.0) -> httpx.Response:
+    """GET a MakerWorld URL with manual redirect handling so:
+    1. Every redirect hop is validated with _check_url_public (SSRF guard).
+    2. The MakerWorld session cookie is NEVER sent to non-makerworld.com hosts
+       (httpx's follow_redirects=True would forward explicit Cookie headers
+       across domains on a 302 to S3/CDN/attacker).
+    """
+    current = url
+    cur_params = params
+    for _ in range(_MAX_REDIRECTS + 1):
+        headers = {"User-Agent": _MAKERWORLD_UA}
+        if session_cookie and _host_is(current, "makerworld.com"):
+            headers["Cookie"] = session_cookie
+        kwargs: dict = {
+            "headers": headers,
+            "timeout": timeout,
+            "follow_redirects": False,
+        }
+        if cur_params is not None:
+            kwargs["params"] = cur_params
+            cur_params = None
+        resp = httpx.get(current, **kwargs)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("location")
+            if not loc:
+                return resp
+            next_url = urljoin(current, loc)
+            _check_url_public(next_url)
+            current = next_url
+            continue
+        return resp
+    raise FetchError("Too many redirects.")
+
+
 def _makerworld_f3mf_download(instance_id: str, job_dir: Path,
                               session_cookie: str = "") -> Path:
     """Download a profile 3MF via the design-service f3mf endpoint.
@@ -330,21 +416,21 @@ def _makerworld_f3mf_download(instance_id: str, job_dir: Path,
     and lets other exceptions propagate so the caller can fall back to the
     legacy page scrape.
     """
-    headers = {"User-Agent": _MAKERWORLD_UA}
-    if session_cookie:
-        headers["Cookie"] = session_cookie
-    resp = httpx.get(
+    resp = _get_makerworld_safe(
         MAKERWORLD_F3MF_API.format(instance_id=instance_id),
+        session_cookie=session_cookie,
         params={"type": "download"},
-        headers=headers,
         timeout=30.0,
-        follow_redirects=True,
     )
     if resp.status_code in (401, 403):
         raise NeedsManualUpload(MAKERWORLD_LOGIN_HINT)
     resp.raise_for_status()
     content_type = resp.headers.get("content-type", "")
     body = resp.content
+    if len(body) > MAX_DOWNLOAD_BYTES:
+        raise FetchError(
+            f"Download exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit."
+        )
     if "application/json" in content_type or body[:1] == b"{":
         data = resp.json()
         if not isinstance(data, dict):
@@ -405,11 +491,8 @@ def _download_makerworld_legacy(url: str, job_dir: Path, session_cookie: str = "
         # MakerWorld in its path/query (see _host_is). Routing should have
         # caught this in detect_source_type; this is defense in depth.
         raise NeedsManualUpload()
-    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
-    if session_cookie:
-        headers["Cookie"] = session_cookie
     try:
-        resp = httpx.get(url, headers=headers, timeout=25.0, follow_redirects=True)
+        resp = _get_makerworld_safe(url, session_cookie=session_cookie, timeout=25.0)
         if resp.status_code in (401, 403):
             raise NeedsManualUpload()
         html = resp.text

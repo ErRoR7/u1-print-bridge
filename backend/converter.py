@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import zipfile
 from pathlib import Path
@@ -38,6 +39,9 @@ CONVERT_TIMEOUT_S = 120.0
 HEALTH_TIMEOUT_S = 5.0
 
 PROJECT_SETTINGS = "Metadata/project_settings.config"
+_MAX_SETTINGS_BYTES = 10 * 1024 * 1024
+_MAX_CONVERTED_BYTES = 200 * 1024 * 1024
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 # httpx must not use env proxies for LAN hosts (same as moonraker/spoolman).
 _NO_PROXY = {"trust_env": False}
@@ -53,7 +57,21 @@ def _read_project_settings(path: str | Path) -> dict | None:
         with zipfile.ZipFile(path) as zf:
             if PROJECT_SETTINGS not in zf.namelist():
                 return None
-            return json.loads(zf.read(PROJECT_SETTINGS))
+            info = zf.getinfo(PROJECT_SETTINGS)
+            if info.file_size > _MAX_SETTINGS_BYTES:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            with zf.open(info, "r") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_SETTINGS_BYTES:
+                        return None
+                    chunks.append(chunk)
+            return json.loads(b"".join(chunks))
     except Exception:
         return None
 
@@ -135,13 +153,24 @@ def convert_file(base_url: str, src_path: str | Path, dest_path: str | Path,
             resp.raise_for_status()
             body = resp.json()
             job_id = body.get("job_id") if isinstance(body, dict) else None
-            if not job_id:
-                raise ConverterError("converter response had no job_id")
+            if (not isinstance(job_id, str)
+                    or not _SAFE_JOB_ID_RE.match(job_id)
+                    or job_id in (".", "..")):
+                raise ConverterError("converter response had no valid job_id")
             with client.stream("GET", f"{url}/api/download/{job_id}") as dl:
                 dl.raise_for_status()
-                with dest_path.open("wb") as out:
-                    for chunk in dl.iter_bytes():
-                        out.write(chunk)
+                total = 0
+                try:
+                    with dest_path.open("wb") as out:
+                        for chunk in dl.iter_bytes():
+                            total += len(chunk)
+                            if total > _MAX_CONVERTED_BYTES:
+                                raise ConverterError(
+                                    f"converted file exceeds {_MAX_CONVERTED_BYTES // (1024 * 1024)} MB limit")
+                            out.write(chunk)
+                except Exception:
+                    dest_path.unlink(missing_ok=True)
+                    raise
             diff = body.get("diff") if isinstance(body, dict) else None
             counts = diff.get("counts") if isinstance(diff, dict) else None
             return counts if isinstance(counts, dict) else {}
